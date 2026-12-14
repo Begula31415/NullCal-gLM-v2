@@ -102,7 +102,47 @@ def load_masked_lm(repo: str, dtype):
     checkpoint is ever updated the signature check makes this a no-op.
     """
     import inspect
+    import transformers.pytorch_utils as _pu
     from transformers import AutoConfig, AutoModelForMaskedLM
+
+    if not hasattr(_pu, "find_pruneable_heads_and_indices"):
+        def _find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
+            import torch
+            heads = set(heads) - set(already_pruned_heads)
+            mask = torch.ones(n_heads, head_size)
+            for head in heads:
+                head = head - sum(1 if h < head else 0 for h in already_pruned_heads)
+                mask[head] = 0
+            mask = mask.view(-1).contiguous().eq(1)
+            index = torch.arange(len(mask))[mask].long()
+            return heads, index
+
+        _pu.find_pruneable_heads_and_indices = _find_pruneable_heads_and_indices
+
+    if not hasattr(_pu, "prune_linear_layer"):
+        def _prune_linear_layer(layer, index, dim=0):
+            import torch
+            index = index.to(layer.weight.device)
+            W = layer.weight.index_select(dim, index).clone().detach()
+            b = layer.bias.clone().detach() if layer.bias is not None and dim == 0 else None
+            if layer.bias is not None and dim == 0:
+                b = layer.bias[index].clone().detach()
+            elif layer.bias is not None:
+                b = layer.bias.clone().detach()
+            new_size = list(layer.weight.size())
+            new_size[dim] = len(index)
+            new_layer = torch.nn.Linear(new_size[1], new_size[0], bias=layer.bias is not None).to(layer.weight.device)
+            new_layer.weight.requires_grad = False
+            new_layer.weight.copy_(W.contiguous())
+            new_layer.weight.requires_grad = True
+            if b is not None:
+                new_layer.bias.requires_grad = False
+                new_layer.bias.copy_(b.contiguous())
+                new_layer.bias.requires_grad = True
+            return new_layer
+
+        _pu.prune_linear_layer = _prune_linear_layer
+
     try:
         return AutoModelForMaskedLM.from_pretrained(
             repo, trust_remote_code=True, torch_dtype=dtype)

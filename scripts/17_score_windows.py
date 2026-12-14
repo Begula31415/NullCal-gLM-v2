@@ -87,24 +87,32 @@ def run_ctx2k(scorer, args) -> None:
         oligo_len = int(m["oligo_len"])
         ctx_seq = ctx_seqs[elem]
         snv = variants[variants["Element"] == elem].copy()
-        D_full = element_deltas(
-            scorer,
-            ctx_seq,
-            K=args.K,
-            seed=args.seed,
-            positions=range(offset, offset + oligo_len),
-            half_width=args.half_width,
-        )
-        D_oligo = D_full[offset: offset + oligo_len]
-        np.savez_compressed(
-            delta_dir / f"{elem}.npz",
-            D=D_oligo.astype(np.float32),
-            K=np.array(args.K),
-            half_width=np.array(-1 if args.half_width is None else args.half_width),
-            offset=np.array(offset),
-        )
-        scored_parts.append(variant_scores(snv, D_oligo, K=args.K, seed=args.seed))
-        print(f"[ctx2k {k_idx}/{len(elems)}] {elem} ({oligo_len} in {len(ctx_seq)} bp) elapsed={time.time() - t0:.1f}s", flush=True)
+        npz_path = delta_dir / f"{elem}.npz"
+        if npz_path.exists():
+            z = np.load(npz_path)
+            D_oligo = z["D"]
+            K_use = int(z["K"]) if "K" in z else args.K
+            print(f"[ctx2k {k_idx}/{len(elems)}] {elem} loaded cached .npz (K={K_use})", flush=True)
+        else:
+            D_full = element_deltas(
+                scorer,
+                ctx_seq,
+                K=args.K,
+                seed=args.seed,
+                positions=range(offset, offset + oligo_len),
+                half_width=args.half_width,
+            )
+            D_oligo = D_full[offset: offset + oligo_len]
+            K_use = args.K
+            np.savez_compressed(
+                npz_path,
+                D=D_oligo.astype(np.float32),
+                K=np.array(args.K),
+                half_width=np.array(-1 if args.half_width is None else args.half_width),
+                offset=np.array(offset),
+            )
+            print(f"[ctx2k {k_idx}/{len(elems)}] {elem} ({oligo_len} in {len(ctx_seq)} bp) elapsed={time.time() - t0:.1f}s", flush=True)
+        scored_parts.append(variant_scores(snv, D_oligo, K=K_use, seed=args.seed))
 
     df = pd.concat(scored_parts, ignore_index=True)
     scores_path = ROOT / "results" / f"scores_ctx2k_{tag}.tsv.gz"
