@@ -209,7 +209,11 @@ class KmerMaskedScorer(_HF):
 
     def __init__(self, name="nt500", **kw):
         super().__init__(name, single_nt=False, **kw)
-        self.model = load_masked_lm(self.repo, self.dtype).to(self.device).eval()
+        # Keep base weights in float32 because NT500's custom ESM RotaryEmbedding promotes
+        # Q/K to float32; loading weights directly in float16 crashes attention matmul
+        # ("expected scalar type Float but found Half"). Use autocast for --fp16 instead.
+        self.use_amp = (self.dtype == self.torch.float16) and str(self.device).startswith("cuda")
+        self.model = load_masked_lm(self.repo, self.torch.float32).to(self.device).eval()
         self.mask_id = self.tok.mask_token_id
         self.cls_id = self.tok.cls_token_id
         self.pad_id = self.tok.pad_token_id if self.tok.pad_token_id is not None else 0
@@ -256,7 +260,16 @@ class KmerMaskedScorer(_HF):
                 p_idx = torch.tensor(tgt, device=self.device)
                 ar = torch.arange(len(rows), device=self.device)
                 x[ar, p_idx] = self.mask_id
-                logits = self.model(input_ids=x, attention_mask=am).logits.float()[ar, p_idx]
+                if self.use_amp:
+                    amp_ctx = (
+                        torch.amp.autocast("cuda", dtype=torch.float16)
+                        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
+                        else torch.cuda.amp.autocast(dtype=torch.float16)
+                    )
+                    with amp_ctx:
+                        logits = self.model(input_ids=x, attention_mask=am).logits.float()[ar, p_idx]
+                else:
+                    logits = self.model(input_ids=x, attention_mask=am).logits.float()[ar, p_idx]
                 c = torch.tensor(cand, device=self.device)
                 out.append(torch.log_softmax(logits.gather(-1, c), -1).cpu().numpy())
         return np.concatenate(out)
